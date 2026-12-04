@@ -10,7 +10,7 @@ pip install -r requirements.txt
 ## Komendy
 | Komenda | Opis |
 |---|---|
-| `python s2g.py import [--days N] [--activity ID] [--dry-run] [--trainer-flag]` | pobiera treningi z trenażera ze Stravy i wysyła do Garmin Connect |
+| `python s2g.py import [--days N] [--activity ID] [--dry-run] [--no-sheet]` | pobiera ze Stravy tylko treningi z flagą „Trainer” (jazda na trenażerze) i wysyła do Garmin Connect |
 | `python s2g.py push [--dry-run] plik.fit ...` | przepisuje pliki `.fit` na Edge 520 i wysyła do Garmin Connect (pomija duplikaty, okno ±120 s) |
 | `python s2g.py log [--dry-run] plik.fit ...` | dopisuje trening z pliku `.fit` do arkusza, bez wysyłki do Garmina |
 | `python s2g.py patch IN.fit OUT.fit` | tylko przepisuje plik, bez wysyłki |
@@ -21,7 +21,6 @@ pip install -r requirements.txt
 - `STRAVA_CLIENT_ID`, `STRAVA_CLIENT_SECRET`, `STRAVA_REFRESH_TOKEN` – tylko dla `import`
 - `GOOGLE_SERVICE_ACCOUNT_JSON` – JSON konta usługi Google; arkusz trzeba mu udostępnić z prawem edycji. Bez tej zmiennej `push` i `import` pomijają zapis do arkusza.
 - `SHEET_ID`, `SHEET_TAB`, `SHEET_START_ROW`, `SHEET_TZ` – opcjonalnie; domyślnie arkusz „Rower i bieżnia”, zakładka `Rower`, wiersz 106, `Europe/Warsaw`
-- `GEAR_REGEX` – opcjonalnie, regex na nazwę sprzętu (domyślnie `trena[żz]er|trainer`)
 
 ## Uwagi
 - Pliki `.fit` i tokeny są w `.gitignore`.

@@ -2,7 +2,7 @@
 """Strava (sprzęt = trenażer) -> plik FIT jako Garmin Edge 520 -> Garmin Connect.
 
 Komendy:
-  import         pobierz ostatnie treningi z trenażera ze Stravy i wyślij do Garmin Connect
+  import         pobierz ostatnie treningi z flagą 'Trainer' ze Stravy, wyślij do Garmin Connect i dopisz do arkusza
   push FILES     przepisz pliki .fit na Edge 520, wyślij do Garmin Connect i dopisz do arkusza
   patch IN OUT   przepisz istniejący plik .fit tak, jakby pochodził z Edge 520
   log FILES      tylko dopisz trening z pliku .fit do arkusza (bez wysyłki do Garmina)
@@ -13,7 +13,6 @@ Sekrety (zmienne środowiskowe):
   GARMINTOKENS   (JSON z `garmin-login`)
   GOOGLE_SERVICE_ACCOUNT_JSON   (JSON konta usługi; arkusz musi być mu udostępniony do edycji)
 Opcjonalne:
-  GEAR_REGEX     regex na nazwę sprzętu w Stravie (domyślnie: trena[żz]er|trainer)
   SHEET_ID, SHEET_TAB, SHEET_START_ROW, SHEET_TZ   (domyślnie: arkusz "Rower i bieżnia",
                  zakładka Rower, wiersz 106, Europe/Warsaw)
 """
@@ -38,7 +37,6 @@ EDGE_520_PRODUCT = 2067      # FIT SDK: edge520
 EDGE_520_SOFTWARE = 9.0      # wersja firmware (6.70 -> 670/100)
 FAKE_SERIAL = 3912345678     # stały numer seryjny, żeby urządzenie było "to samo"
 
-GEAR_REGEX = os.environ.get("GEAR_REGEX", r"trena[żz]er|trainer")
 
 
 # ------------------------------------------------------------------ Strava --
@@ -74,10 +72,6 @@ class Strava:
         r.raise_for_status()
         return r.json()
 
-    def gear_names(self) -> dict[str, str]:
-        ath = self.get("/athlete")
-        return {g["id"]: g["name"] for g in (ath.get("bikes") or []) + (ath.get("shoes") or [])}
-
     def recent(self, days: int) -> list[dict]:
         after = int((datetime.now(timezone.utc) - timedelta(days=days)).timestamp())
         out, page = [], 1
@@ -94,13 +88,9 @@ class Strava:
         return {k: v["data"] for k, v in data.items()}
 
 
-def is_trainer_activity(act: dict, gear: dict[str, str], use_flag: bool) -> bool:
-    if (act.get("sport_type") or act.get("type")) == "VirtualRide":   # MyWhoosh, Zwift itp.
-        return True
-    name = gear.get(act.get("gear_id") or "", "")
-    if name and re.search(GEAR_REGEX, name, re.I):
-        return True
-    return bool(use_flag and act.get("trainer"))
+def is_trainer_activity(act: dict) -> bool:
+    """Tylko aktywności z zaznaczoną w Stravie flagą 'Trainer' (jazda na trenażerze)."""
+    return bool(act.get("trainer"))
 
 
 def came_from_garmin(act: dict) -> bool:
@@ -468,12 +458,10 @@ def try_log(e: dict, a) -> int:
 # --------------------------------------------------------------------- CLI --
 def cmd_import(a) -> int:
     strava = Strava()
-    gear = strava.gear_names()
     if a.activity:
         acts = [strava.get(f"/activities/{a.activity}")]
     else:
-        acts = [x for x in strava.recent(a.days)
-                if is_trainer_activity(x, gear, a.trainer_flag)]
+        acts = [x for x in strava.recent(a.days) if is_trainer_activity(x)]
     acts = [x for x in acts if not came_from_garmin(x)]
     acts.sort(key=lambda x: x["start_date"])
     if not acts:
@@ -584,8 +572,6 @@ def main() -> int:
     i.add_argument("--activity", type=int, help="konkretne ID aktywności Stravy")
     i.add_argument("--dry-run", action="store_true", help="tylko pokaż, co zostałoby wysłane")
     i.add_argument("--no-sheet", action="store_true", help="nie dopisuj do arkusza")
-    i.add_argument("--trainer-flag", action="store_true",
-                   help="łap też treningi z flagą 'trainer' bez dopasowanego sprzętu")
     i.set_defaults(fn=cmd_import)
     pu = sub.add_parser("push", help="przepisz pliki .fit na Edge 520 i wyślij do Garmin Connect")
     pu.add_argument("files", nargs="+")

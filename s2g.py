@@ -95,6 +95,8 @@ class Strava:
 
 
 def is_trainer_activity(act: dict, gear: dict[str, str], use_flag: bool) -> bool:
+    if (act.get("sport_type") or act.get("type")) == "VirtualRide":   # MyWhoosh, Zwift itp.
+        return True
     name = gear.get(act.get("gear_id") or "", "")
     if name and re.search(GEAR_REGEX, name, re.I):
         return True

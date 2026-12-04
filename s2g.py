@@ -15,7 +15,7 @@ Sekrety (zmienne środowiskowe):
 Opcjonalne:
   GEAR_REGEX     regex na nazwę sprzętu w Stravie (domyślnie: trena[żz]er|trainer)
   SHEET_ID, SHEET_TAB, SHEET_START_ROW, SHEET_TZ   (domyślnie: arkusz "Rower i bieżnia",
-                 zakładka Sheet1, wiersz 106, Europe/Warsaw)
+                 zakładka Rower, wiersz 106, Europe/Warsaw)
 """
 from __future__ import annotations
 
@@ -297,7 +297,7 @@ def upload(g, path: Path, name: str | None) -> str:
 
 # ------------------------------------------------------------ Google Sheet --
 SHEET_ID = os.environ.get("SHEET_ID", "1etrZYgpKbs1dlaWF4DYpVfMHvcpHvHQ2_95HBeKFU7I")
-SHEET_TAB = os.environ.get("SHEET_TAB", "Sheet1")
+SHEET_TAB = os.environ.get("SHEET_TAB", "Rower")
 SHEET_START_ROW = int(os.environ.get("SHEET_START_ROW", "106"))
 SHEET_TZ = os.environ.get("SHEET_TZ", "Europe/Warsaw")
 SHEET_SECTION_END = "Bieżnia"   # nagłówek drugiej tabeli – pod nim nie wolno dopisywać rowerów

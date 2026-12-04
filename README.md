@@ -20,7 +20,7 @@ pip install -r requirements.txt
 - `GARMINTOKENS` – JSON z `garmin-login` (pola `di_token`, `di_refresh_token`, `di_client_id`; `di_token` wygasa po ok. dobie, odświeżany refresh tokenem)
 - `STRAVA_CLIENT_ID`, `STRAVA_CLIENT_SECRET`, `STRAVA_REFRESH_TOKEN` – tylko dla `import`
 - `GOOGLE_SERVICE_ACCOUNT_JSON` – JSON konta usługi Google; arkusz trzeba mu udostępnić z prawem edycji. Bez tej zmiennej `push` i `import` pomijają zapis do arkusza.
-- `SHEET_ID`, `SHEET_TAB`, `SHEET_START_ROW`, `SHEET_TZ` – opcjonalnie; domyślnie arkusz „Rower i bieżnia”, zakładka `Sheet1`, wiersz 106, `Europe/Warsaw`
+- `SHEET_ID`, `SHEET_TAB`, `SHEET_START_ROW`, `SHEET_TZ` – opcjonalnie; domyślnie arkusz „Rower i bieżnia”, zakładka `Rower`, wiersz 106, `Europe/Warsaw`
 - `GEAR_REGEX` – opcjonalnie, regex na nazwę sprzętu (domyślnie `trena[żz]er|trainer`)
 
 ## Uwagi

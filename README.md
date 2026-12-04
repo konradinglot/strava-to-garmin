@@ -10,7 +10,7 @@ pip install -r requirements.txt
 ## Komendy
 | Komenda | Opis |
 |---|---|
-| `python s2g.py import [--days N] [--activity ID] [--dry-run] [--no-sheet]` | pobiera ze Stravy tylko treningi z flagą „Trainer” (jazda na trenażerze) i wysyła do Garmin Connect |
+| `python s2g.py import [--days N] [--activity ID] [--dry-run] [--no-sheet]` | pobiera ze Stravy tylko treningi z flagą „Trainer”, a gdy flagi brak w danych, typu `VirtualRide` i wysyła do Garmin Connect |
 | `python s2g.py push [--dry-run] plik.fit ...` | przepisuje pliki `.fit` na Edge 520 i wysyła do Garmin Connect (pomija duplikaty, okno ±120 s) |
 | `python s2g.py log [--dry-run] plik.fit ...` | dopisuje trening z pliku `.fit` do arkusza, bez wysyłki do Garmina |
 | `python s2g.py patch IN.fit OUT.fit` | tylko przepisuje plik, bez wysyłki |

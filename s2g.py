@@ -2,7 +2,7 @@
 """Strava (sprzęt = trenażer) -> plik FIT jako Garmin Edge 520 -> Garmin Connect.
 
 Komendy:
-  import         pobierz ostatnie treningi z flagą 'Trainer' ze Stravy, wyślij do Garmin Connect i dopisz do arkusza
+  import         pobierz ze Stravy treningi z flagą 'Trainer' (lub VirtualRide, gdy flagi brak), wyślij do Garmin Connect i dopisz do arkusza
   push FILES     przepisz pliki .fit na Edge 520, wyślij do Garmin Connect i dopisz do arkusza
   patch IN OUT   przepisz istniejący plik .fit tak, jakby pochodził z Edge 520
   log FILES      tylko dopisz trening z pliku .fit do arkusza (bez wysyłki do Garmina)
@@ -89,8 +89,10 @@ class Strava:
 
 
 def is_trainer_activity(act: dict) -> bool:
-    """Tylko aktywności z zaznaczoną w Stravie flagą 'Trainer' (jazda na trenażerze)."""
-    return bool(act.get("trainer"))
+    """Flaga 'Trainer' ze Stravy; gdy jej nie ma, rozstrzyga typ VirtualRide (np. MyWhoosh)."""
+    if act.get("trainer") is not None:
+        return bool(act["trainer"])
+    return (act.get("sport_type") or act.get("type")) == "VirtualRide"
 
 
 def came_from_garmin(act: dict) -> bool:

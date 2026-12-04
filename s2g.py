@@ -3,14 +3,19 @@
 
 Komendy:
   import         pobierz ostatnie treningi z trenażera ze Stravy i wyślij do Garmin Connect
+  push FILES     przepisz pliki .fit na Edge 520, wyślij do Garmin Connect i dopisz do arkusza
   patch IN OUT   przepisz istniejący plik .fit tak, jakby pochodził z Edge 520
+  log FILES      tylko dopisz trening z pliku .fit do arkusza (bez wysyłki do Garmina)
   garmin-login   (lokalnie, jednorazowo) zaloguj się do Garmina i wypisz GARMINTOKENS
 
 Sekrety (zmienne środowiskowe):
   STRAVA_CLIENT_ID, STRAVA_CLIENT_SECRET, STRAVA_REFRESH_TOKEN
   GARMINTOKENS   (JSON z `garmin-login`)
+  GOOGLE_SERVICE_ACCOUNT_JSON   (JSON konta usługi; arkusz musi być mu udostępniony do edycji)
 Opcjonalne:
   GEAR_REGEX     regex na nazwę sprzętu w Stravie (domyślnie: trena[żz]er|trainer)
+  SHEET_ID, SHEET_TAB, SHEET_START_ROW, SHEET_TZ   (domyślnie: arkusz "Rower i bieżnia",
+                 zakładka Sheet1, wiersz 106, Europe/Warsaw)
 """
 from __future__ import annotations
 
@@ -23,6 +28,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -289,6 +295,174 @@ def upload(g, path: Path, name: str | None) -> str:
     return f"ok (garmin id {ids[0]})" if ids else "ok"
 
 
+# ------------------------------------------------------------ Google Sheet --
+SHEET_ID = os.environ.get("SHEET_ID", "1etrZYgpKbs1dlaWF4DYpVfMHvcpHvHQ2_95HBeKFU7I")
+SHEET_TAB = os.environ.get("SHEET_TAB", "Sheet1")
+SHEET_START_ROW = int(os.environ.get("SHEET_START_ROW", "106"))
+SHEET_TZ = os.environ.get("SHEET_TZ", "Europe/Warsaw")
+SHEET_SECTION_END = "Bieżnia"   # nagłówek drugiej tabeli – pod nim nie wolno dopisywać rowerów
+# Kolumny: A Date, B Time, C Elevation, D Weighted Avg Power, E Avg Power, F Avg HR,
+#          G, H formuły, I plan (zawsze puste), J komentarz.
+SHEET_CHECK_COLS = (0, 1, 3, 4, 5, 8, 9)   # C, G, H są wstępnie wypełnione – nie liczą się
+
+
+def normalized_power(power: list[int]) -> float | None:
+    """Moc znormalizowana (30 s średnia krocząca, średnia 4. potęgi, pierwiastek 4. stopnia)."""
+    if len(power) < 30:
+        return None
+    roll = [sum(power[i - 29:i + 1]) / 30 for i in range(29, len(power))]
+    return (sum(x ** 4 for x in roll) / len(roll)) ** 0.25
+
+
+def fit_entry(path: Path) -> dict:
+    """Dane treningu z pliku .fit (bez mocy ważonej ze Stravy)."""
+    from garmin_fit_sdk import Decoder, Stream
+
+    msgs, _ = Decoder(Stream.from_file(str(path))).read()
+    ses = (msgs.get("session_mesgs") or [{}])[0]
+    recs = msgs.get("record_mesgs") or []
+    start = ses.get("start_time") or fit_start_time(path)
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=timezone.utc)
+    secs = ses.get("total_timer_time") or ses.get("total_elapsed_time") or len(recs)
+    power = [r.get("power") or 0 for r in recs] if any("power" in r for r in recs) else []
+    hrs = [r["heart_rate"] for r in recs if r.get("heart_rate")]
+    np_ = normalized_power(power)
+    stem = re.sub(r"^MyWhoosh[_ ]", "", path.stem).replace("_", " ")
+    return {
+        "start": start,
+        "minutes": round(secs / 60),
+        "avg_power": round(sum(power) / len(power)) if power else None,
+        "weighted": round(np_) if np_ else None,
+        "weighted_src": "fit",
+        "avg_hr": round(sum(hrs) / len(hrs)) if hrs else ses.get("avg_heart_rate"),
+        "comment": stem,
+    }
+
+
+def strava_lookup(start: datetime) -> dict | None:
+    """Znajdź w Stravie aktywność o tym starcie (±5 min); None, gdy brak lub brak dostępu."""
+    if not all(os.environ.get(k) for k in ("STRAVA_CLIENT_ID", "STRAVA_CLIENT_SECRET", "STRAVA_REFRESH_TOKEN")):
+        return None
+    try:
+        ts = int(start.timestamp())
+        acts = Strava().get("/athlete/activities", after=ts - 3600, before=ts + 3600, per_page=30)
+    except Exception as e:
+        print(f"  (Strava niedostępna: {e})", file=sys.stderr)
+        return None
+    for x in acts:
+        s = datetime.fromisoformat(x["start_date"].replace("Z", "+00:00"))
+        if abs((s - start).total_seconds()) <= 300:
+            return x
+    return None
+
+
+def clean_title(name: str) -> str:
+    return re.sub(r"^MyWhoosh\s*-\s*", "", name or "").strip()
+
+
+def entry_from_fit(path: Path) -> dict:
+    """Wpis do arkusza z pliku .fit; moc ważona i tytuł ze Stravy, jeśli aktywność już tam jest."""
+    e = fit_entry(path)
+    act = strava_lookup(e["start"])
+    if act:
+        if act.get("weighted_average_watts"):
+            e["weighted"], e["weighted_src"] = round(act["weighted_average_watts"]), "strava"
+        if act.get("name"):
+            e["comment"] = clean_title(act["name"])
+    return e
+
+
+def entry_from_strava(act: dict) -> dict:
+    return {
+        "start": datetime.fromisoformat(act["start_date"].replace("Z", "+00:00")),
+        "minutes": round(float(act.get("moving_time") or act.get("elapsed_time") or 0) / 60),
+        "avg_power": round(act["average_watts"]) if act.get("average_watts") else None,
+        "weighted": round(act["weighted_average_watts"]) if act.get("weighted_average_watts") else None,
+        "weighted_src": "strava",
+        "avg_hr": round(act["average_heartrate"]) if act.get("average_heartrate") else None,
+        "comment": clean_title(act.get("name", "")),
+    }
+
+
+def entry_date(e: dict) -> str:
+    return e["start"].astimezone(ZoneInfo(SHEET_TZ)).strftime("%d.%m.%Y")
+
+
+def plan_sheet_write(values: list[list], e: dict, start_row: int = SHEET_START_ROW) -> tuple[str, int]:
+    """Zdecyduj, co zrobić z wpisem. `values` to cały arkusz (get_all_values), wiersz 1 = values[0].
+
+    ("duplicate", r)  trening już jest w wierszu r (ta sama data, czas i średnia moc)
+    ("fill", r)       pierwszy pusty wiersz od start_row, przed nagłówkiem tabeli z bieżnią
+    ("full", r)       brak pustych wierszy przed nagłówkiem bieżni (r) – nic nie zapisujemy
+    Wypełnionych wierszy nigdy się nie nadpisuje; wolne miejsce zapewnia użytkownik.
+    """
+    def cell(r: int, c: int) -> str:
+        row = values[r - 1] if r - 1 < len(values) else []
+        return str(row[c]).strip() if c < len(row) else ""
+
+    end = next((r for r in range(start_row, len(values) + 1) if cell(r, 0) == SHEET_SECTION_END),
+               len(values) + 1)
+    date = entry_date(e)
+    for r in range(3, end):
+        if cell(r, 0) == date and cell(r, 1) == str(e["minutes"]) and cell(r, 4) == str(e["avg_power"]):
+            return "duplicate", r
+    for r in range(start_row, end):
+        if all(cell(r, c) == "" for c in SHEET_CHECK_COLS):
+            return "fill", r
+    return "full", end
+
+
+def sheet_ws():
+    import gspread
+
+    raw = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON")
+    if not raw:
+        raise SystemExit("Brak GOOGLE_SERVICE_ACCOUNT_JSON (konto usługi z dostępem do arkusza).")
+    gc = gspread.service_account_from_dict(json.loads(raw))
+    return gc.open_by_key(SHEET_ID).worksheet(SHEET_TAB)
+
+
+def log_to_sheet(e: dict, dry_run: bool = False) -> str:
+    def v(x):
+        return "" if x is None else x
+
+    line = (f"{entry_date(e)}  {e['minutes']} min  moc ważona {e['weighted']} W ({e['weighted_src']})  "
+            f"śr. moc {e['avg_power']} W  śr. tętno {e['avg_hr']}  {e['comment']!r}")
+    if dry_run:
+        return f"[dry-run] arkusz: {line}"
+    ws = sheet_ws()
+    action, r = plan_sheet_write(ws.get_all_values(), e)
+    if action == "duplicate":
+        return f"= już jest w arkuszu (wiersz {r}): {line}"
+    if action == "full":
+        raise RuntimeError(f"brak wolnych wierszy w arkuszu przed wierszem {r} ('{SHEET_SECTION_END}'); "
+                           f"zrób miejsce i uruchom: python s2g.py log PLIK.fit")
+    date = "'" + entry_date(e)   # apostrof: data ma zostać tekstem, jak w reszcie arkusza
+    # C, G, H są już w wolnym wierszu (n/a i formuły), kolumny I nie ruszamy
+    ws.batch_update([
+        {"range": f"A{r}:B{r}", "values": [[date, e["minutes"]]]},
+        {"range": f"D{r}:F{r}", "values": [[v(e["weighted"]), v(e["avg_power"]), v(e["avg_hr"])]]},
+        {"range": f"J{r}", "values": [[e["comment"]]]},
+    ], value_input_option="USER_ENTERED")
+    return f"+ arkusz, wiersz {r}: {line}"
+
+
+def try_log(e: dict, a) -> int:
+    """Zapis do arkusza po udanym uploadzie; błąd arkusza nie unieważnia uploadu."""
+    if getattr(a, "no_sheet", False):
+        return 0
+    if not a.dry_run and not os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON"):
+        print("  (pomijam arkusz: brak GOOGLE_SERVICE_ACCOUNT_JSON)", file=sys.stderr)
+        return 0
+    try:
+        print(" ", log_to_sheet(e, a.dry_run))
+        return 0
+    except Exception as ex:
+        print(f"  ! arkusz: {ex}", file=sys.stderr)
+        return 1
+
+
 # --------------------------------------------------------------------- CLI --
 def cmd_import(a) -> int:
     strava = Strava()
@@ -328,6 +502,8 @@ def cmd_import(a) -> int:
         print(f"{'+' if status.startswith('ok') else '!'} {status}: {label}")
         if status.startswith("error"):
             exit_code = 1
+        elif status.startswith("ok"):
+            exit_code |= try_log(entry_from_strava({**act, **detail}), a)
     return exit_code
 
 
@@ -353,6 +529,8 @@ def cmd_push(a) -> int:
             patch_fit(src, dst)
             if a.dry_run:
                 print(f"[dry-run] {src.name}: start {start}, przepisany na Edge 520")
+                if not a.no_sheet:
+                    try_log(entry_from_fit(src), a)
                 continue
             if start and garmin_has_activity(g, start):
                 print(f"= już jest w Garmin Connect: {src.name} ({start})")
@@ -360,6 +538,20 @@ def cmd_push(a) -> int:
             status = upload(g, dst, None)
         print(f"{'+' if status.startswith('ok') else '!'} {status}: {src.name} ({start})")
         if status.startswith("error"):
+            code = 1
+        elif status.startswith("ok") and not a.no_sheet:
+            code |= try_log(entry_from_fit(src), a)
+    return code
+
+
+def cmd_log(a) -> int:
+    code = 0
+    for f in a.files:
+        e = entry_from_fit(Path(f))
+        try:
+            print(log_to_sheet(e, a.dry_run))
+        except Exception as ex:
+            print(f"! arkusz: {ex}", file=sys.stderr)
             code = 1
     return code
 
@@ -389,13 +581,19 @@ def main() -> int:
     i.add_argument("--days", type=int, default=3, help="ile dni wstecz (domyślnie 3)")
     i.add_argument("--activity", type=int, help="konkretne ID aktywności Stravy")
     i.add_argument("--dry-run", action="store_true", help="tylko pokaż, co zostałoby wysłane")
+    i.add_argument("--no-sheet", action="store_true", help="nie dopisuj do arkusza")
     i.add_argument("--trainer-flag", action="store_true",
                    help="łap też treningi z flagą 'trainer' bez dopasowanego sprzętu")
     i.set_defaults(fn=cmd_import)
     pu = sub.add_parser("push", help="przepisz pliki .fit na Edge 520 i wyślij do Garmin Connect")
     pu.add_argument("files", nargs="+")
     pu.add_argument("--dry-run", action="store_true")
+    pu.add_argument("--no-sheet", action="store_true", help="nie dopisuj do arkusza")
     pu.set_defaults(fn=cmd_push)
+    lg = sub.add_parser("log", help="dopisz trening z pliku .fit do arkusza (bez wysyłki do Garmina)")
+    lg.add_argument("files", nargs="+")
+    lg.add_argument("--dry-run", action="store_true")
+    lg.set_defaults(fn=cmd_log)
     pt = sub.add_parser("patch")
     pt.add_argument("src"); pt.add_argument("dst")
     pt.set_defaults(fn=cmd_patch)

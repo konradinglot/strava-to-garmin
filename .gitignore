@@ -1,0 +1,6 @@
+*.fit
+*.env
+.env*
+__pycache__/
+.venv/
+*token*

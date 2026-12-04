@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""Strava (sprzęt = trenażer) -> plik FIT jako Garmin Edge 520 -> Garmin Connect.
+
+Komendy:
+  import         pobierz ostatnie treningi z trenażera ze Stravy i wyślij do Garmin Connect
+  patch IN OUT   przepisz istniejący plik .fit tak, jakby pochodził z Edge 520
+  garmin-login   (lokalnie, jednorazowo) zaloguj się do Garmina i wypisz GARMINTOKENS
+
+Sekrety (zmienne środowiskowe):
+  STRAVA_CLIENT_ID, STRAVA_CLIENT_SECRET, STRAVA_REFRESH_TOKEN
+  GARMINTOKENS   (JSON z `garmin-login`)
+Opcjonalne:
+  GEAR_REGEX     regex na nazwę sprzętu w Stravie (domyślnie: trena[żz]er|trainer)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import requests
+
+# ---------------------------------------------------------------- Edge 520 --
+GARMIN_MANUFACTURER = 1      # garmin
+EDGE_520_PRODUCT = 2067      # FIT SDK: edge520
+EDGE_520_SOFTWARE = 9.0      # wersja firmware (6.70 -> 670/100)
+FAKE_SERIAL = 3912345678     # stały numer seryjny, żeby urządzenie było "to samo"
+
+GEAR_REGEX = os.environ.get("GEAR_REGEX", r"trena[żz]er|trainer")
+
+
+# ------------------------------------------------------------------ Strava --
+class Strava:
+    API = "https://www.strava.com/api/v3"
+
+    def __init__(self) -> None:
+        r = requests.post(
+            "https://www.strava.com/oauth/token",
+            data={
+                "client_id": os.environ["STRAVA_CLIENT_ID"],
+                "client_secret": os.environ["STRAVA_CLIENT_SECRET"],
+                "refresh_token": os.environ["STRAVA_REFRESH_TOKEN"],
+                "grant_type": "refresh_token",
+            },
+            timeout=30,
+        )
+        r.raise_for_status()
+        tok = r.json()
+        self.s = requests.Session()
+        self.s.headers["Authorization"] = f"Bearer {tok['access_token']}"
+        if tok.get("refresh_token") != os.environ["STRAVA_REFRESH_TOKEN"]:
+            print(
+                "UWAGA: Strava wydała nowy refresh token – zaktualizuj STRAVA_REFRESH_TOKEN "
+                "w środowisku, stary może przestać działać.",
+                file=sys.stderr,
+            )
+
+    def get(self, path: str, **params):
+        r = self.s.get(f"{self.API}{path}", params=params, timeout=30)
+        if r.status_code == 429:
+            raise SystemExit("Strava: limit zapytań (429). Spróbuj za kilkanaście minut.")
+        r.raise_for_status()
+        return r.json()
+
+    def gear_names(self) -> dict[str, str]:
+        ath = self.get("/athlete")
+        return {g["id"]: g["name"] for g in (ath.get("bikes") or []) + (ath.get("shoes") or [])}
+
+    def recent(self, days: int) -> list[dict]:
+        after = int((datetime.now(timezone.utc) - timedelta(days=days)).timestamp())
+        out, page = [], 1
+        while True:
+            chunk = self.get("/athlete/activities", after=after, per_page=100, page=page)
+            out += chunk
+            if len(chunk) < 100:
+                return out
+            page += 1
+
+    def streams(self, activity_id: int) -> dict[str, list]:
+        keys = "time,distance,heartrate,watts,cadence,velocity_smooth,altitude,temp"
+        data = self.get(f"/activities/{activity_id}/streams", keys=keys, key_by_type="true")
+        return {k: v["data"] for k, v in data.items()}
+
+
+def is_trainer_activity(act: dict, gear: dict[str, str], use_flag: bool) -> bool:
+    name = gear.get(act.get("gear_id") or "", "")
+    if name and re.search(GEAR_REGEX, name, re.I):
+        return True
+    return bool(use_flag and act.get("trainer"))
+
+
+def came_from_garmin(act: dict) -> bool:
+    """Trening już pochodzi z Garmina (pętla Garmin->Strava->Garmin) – pomijamy."""
+    return str(act.get("external_id") or "").startswith("garmin_push")
+
+
+# ---------------------------------------------------------------- FIT file --
+def _ms(dt: datetime) -> int:
+    return int(dt.timestamp() * 1000)
+
+
+def build_fit(act: dict, streams: dict[str, list], out: Path) -> None:
+    """Zbuduj plik FIT (jazda na trenażerze) ze streamów Stravy, od razu jako Edge 520."""
+    from fit_tool.fit_file_builder import FitFileBuilder
+    from fit_tool.profile.messages.activity_message import ActivityMessage
+    from fit_tool.profile.messages.device_info_message import DeviceInfoMessage
+    from fit_tool.profile.messages.event_message import EventMessage
+    from fit_tool.profile.messages.file_id_message import FileIdMessage
+    from fit_tool.profile.messages.lap_message import LapMessage
+    from fit_tool.profile.messages.record_message import RecordMessage
+    from fit_tool.profile.messages.session_message import SessionMessage
+    from fit_tool.profile.profile_type import (
+        Activity, Event, EventType, FileType, Manufacturer, Sport, SubSport,
+    )
+
+    t = streams["time"]
+    start = datetime.fromisoformat(act["start_date"].replace("Z", "+00:00"))
+    end = start + timedelta(seconds=t[-1])
+
+    b = FitFileBuilder(auto_define=True, min_string_size=50)
+
+    fid = FileIdMessage()
+    fid.type = FileType.ACTIVITY
+    fid.manufacturer = Manufacturer.GARMIN.value
+    fid.product = EDGE_520_PRODUCT
+    fid.serial_number = FAKE_SERIAL
+    fid.time_created = _ms(start)
+    b.add(fid)
+
+    dev = DeviceInfoMessage()
+    dev.timestamp = _ms(start)
+    dev.device_index = 0
+    dev.manufacturer = Manufacturer.GARMIN.value
+    dev.product = EDGE_520_PRODUCT
+    dev.serial_number = FAKE_SERIAL
+    dev.software_version = EDGE_520_SOFTWARE
+    b.add(dev)
+
+    ev = EventMessage()
+    ev.timestamp = _ms(start)
+    ev.event = Event.TIMER
+    ev.event_type = EventType.START
+    b.add(ev)
+
+    def series(key):
+        return streams.get(key)
+
+    hr, pw, cad = series("heartrate"), series("watts"), series("cadence")
+    dist, spd, alt, tmp = (series(k) for k in ("distance", "velocity_smooth", "altitude", "temp"))
+
+    for i, sec in enumerate(t):
+        r = RecordMessage()
+        r.timestamp = _ms(start + timedelta(seconds=sec))
+        if hr: r.heart_rate = int(hr[i])
+        if pw: r.power = int(pw[i])
+        if cad: r.cadence = int(cad[i])
+        if dist: r.distance = float(dist[i])
+        if spd: r.speed = float(spd[i])
+        if alt: r.altitude = float(alt[i])
+        if tmp: r.temperature = int(tmp[i])
+        b.add(r)
+
+    ev = EventMessage()
+    ev.timestamp = _ms(end)
+    ev.event = Event.TIMER
+    ev.event_type = EventType.STOP_ALL
+    b.add(ev)
+
+    def avg_max(vals):
+        vals = [v for v in (vals or []) if v is not None]
+        return (round(sum(vals) / len(vals)), max(vals)) if vals else (None, None)
+
+    elapsed = float(act.get("elapsed_time") or t[-1])
+    moving = float(act.get("moving_time") or elapsed)
+    total_dist = float(act.get("distance") or (dist[-1] if dist else 0))
+    avg_hr, max_hr = avg_max(hr)
+    avg_pw, max_pw = avg_max(pw)
+    avg_cad, max_cad = avg_max(cad)
+
+    def fill(m):
+        m.timestamp = _ms(end)
+        m.start_time = _ms(start)
+        m.total_elapsed_time = elapsed
+        m.total_timer_time = moving
+        m.total_distance = total_dist
+        m.sport = Sport.CYCLING
+        m.sub_sport = SubSport.INDOOR_CYCLING
+        if total_dist and moving:
+            m.avg_speed = total_dist / moving
+        if avg_hr is not None: m.avg_heart_rate, m.max_heart_rate = avg_hr, max_hr
+        if avg_pw is not None: m.avg_power, m.max_power = avg_pw, max_pw
+        if avg_cad is not None: m.avg_cadence, m.max_cadence = avg_cad, max_cad
+        if act.get("calories"): m.total_calories = int(act["calories"])
+        elif act.get("kilojoules"): m.total_calories = int(act["kilojoules"] * 0.239)
+
+    lap = LapMessage(); fill(lap); lap.message_index = 0
+    lap.event = Event.LAP; lap.event_type = EventType.STOP
+    b.add(lap)
+
+    ses = SessionMessage(); fill(ses); ses.message_index = 0
+    ses.event = Event.SESSION; ses.event_type = EventType.STOP
+    ses.first_lap_index = 0; ses.num_laps = 1
+    b.add(ses)
+
+    a = ActivityMessage()
+    a.timestamp = _ms(end)
+    a.total_timer_time = moving
+    a.num_sessions = 1
+    a.type = Activity.MANUAL
+    a.event = Event.ACTIVITY
+    a.event_type = EventType.STOP
+    b.add(a)
+
+    b.build().to_file(str(out))
+
+
+def patch_fit(src: Path, dst: Path) -> None:
+    """Przepisz istniejący plik FIT tak, żeby urządzeniem był Garmin Edge 520
+    (to samo, co robi fitfiletools.com/changer, ale lokalnie)."""
+    from fit_tool.fit_file import FitFile
+    from fit_tool.profile.messages.device_info_message import DeviceInfoMessage
+    from fit_tool.profile.messages.file_id_message import FileIdMessage
+
+    ff = FitFile.from_file(str(src))
+    for rec in ff.records:
+        m = rec.message
+        if isinstance(m, (FileIdMessage, DeviceInfoMessage)):
+            m.manufacturer = GARMIN_MANUFACTURER
+            m.product = EDGE_520_PRODUCT
+            m.serial_number = FAKE_SERIAL
+            if isinstance(m, DeviceInfoMessage):
+                m.software_version = EDGE_520_SOFTWARE
+            # wyczyść pola specyficzne dla poprzedniego producenta
+            for fld in ("product_name", "garmin_product", "favero_product"):
+                try:
+                    m.remove_field(m.get_field_by_name(fld).field_id)
+                except Exception:
+                    pass
+    ff.to_file(str(dst))
+
+
+# ------------------------------------------------------------------ Garmin --
+def garmin_client():
+    from garminconnect import Garmin
+
+    tokens = os.environ.get("GARMINTOKENS")
+    if not tokens:
+        raise SystemExit("Brak GARMINTOKENS – uruchom lokalnie: python s2g.py garmin-login")
+    g = Garmin()
+    g.login(tokenstore=tokens)
+    return g
+
+
+def garmin_has_activity(g, start: datetime) -> bool:
+    d0, d1 = (start - timedelta(days=1)).date(), (start + timedelta(days=1)).date()
+    for a in g.get_activities_by_date(d0.isoformat(), d1.isoformat()):
+        try:
+            s = datetime.strptime(a["startTimeGMT"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        except (KeyError, ValueError):
+            continue
+        if abs((s - start).total_seconds()) < 120:
+            return True
+    return False
+
+
+def upload(g, path: Path, name: str | None) -> str:
+    try:
+        resp = g.upload_activity(str(path))
+    except Exception as e:  # duplikat bywa zgłaszany jako 409
+        if "409" in str(e) or "uplicate" in str(e):
+            return "duplicate"
+        raise
+    res = (resp or {}).get("detailedImportResult", {})
+    if res.get("failures"):
+        msgs = json.dumps(res["failures"], ensure_ascii=False)
+        return "duplicate" if "uplicate" in msgs else f"error: {msgs}"
+    ids = [s.get("internalId") for s in res.get("successes", []) if s.get("internalId")]
+    if ids and name:
+        try:
+            g.set_activity_name(ids[0], name)
+        except Exception as e:
+            print(f"  (nie udało się ustawić nazwy: {e})", file=sys.stderr)
+    return f"ok (garmin id {ids[0]})" if ids else "ok"
+
+
+# --------------------------------------------------------------------- CLI --
+def cmd_import(a) -> int:
+    strava = Strava()
+    gear = strava.gear_names()
+    if a.activity:
+        acts = [strava.get(f"/activities/{a.activity}")]
+    else:
+        acts = [x for x in strava.recent(a.days)
+                if is_trainer_activity(x, gear, a.trainer_flag)]
+    acts = [x for x in acts if not came_from_garmin(x)]
+    acts.sort(key=lambda x: x["start_date"])
+    if not acts:
+        print(f"Brak treningów z trenażera w ostatnich {a.days} dniach.")
+        return 0
+
+    g = None if a.dry_run else garmin_client()
+    exit_code = 0
+    for act in acts:
+        start = datetime.fromisoformat(act["start_date"].replace("Z", "+00:00"))
+        label = f"{start:%Y-%m-%d %H:%M} UTC  {act['name']!r}  ({act['id']})"
+        if a.dry_run:
+            print(f"[dry-run] {label}")
+            continue
+        if garmin_has_activity(g, start):
+            print(f"= już jest w Garmin Connect: {label}")
+            continue
+        detail = strava.get(f"/activities/{act['id']}")
+        streams = strava.streams(act["id"])
+        if "time" not in streams:
+            print(f"! brak streamów (wpis ręczny?): {label}")
+            exit_code = 1
+            continue
+        with tempfile.TemporaryDirectory() as td:
+            fit = Path(td) / f"strava_{act['id']}.fit"
+            build_fit({**act, **detail}, streams, fit)
+            status = upload(g, fit, act["name"])
+        print(f"{'+' if status.startswith('ok') else '!'} {status}: {label}")
+        if status.startswith("error"):
+            exit_code = 1
+    return exit_code
+
+
+def fit_start_time(path: Path) -> datetime | None:
+    from garmin_fit_sdk import Decoder, Stream
+    msgs, _ = Decoder(Stream.from_file(str(path))).read()
+    for key in ("session_mesgs", "file_id_mesgs"):
+        for m in msgs.get(key, []):
+            t = m.get("start_time") or m.get("time_created")
+            if t:
+                return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+    return None
+
+
+def cmd_push(a) -> int:
+    g = None if a.dry_run else garmin_client()
+    code = 0
+    for f in a.files:
+        src = Path(f)
+        start = fit_start_time(src)
+        with tempfile.TemporaryDirectory() as td:
+            dst = Path(td) / src.name
+            patch_fit(src, dst)
+            if a.dry_run:
+                print(f"[dry-run] {src.name}: start {start}, przepisany na Edge 520")
+                continue
+            if start and garmin_has_activity(g, start):
+                print(f"= już jest w Garmin Connect: {src.name} ({start})")
+                continue
+            status = upload(g, dst, None)
+        print(f"{'+' if status.startswith('ok') else '!'} {status}: {src.name} ({start})")
+        if status.startswith("error"):
+            code = 1
+    return code
+
+
+def cmd_patch(a) -> int:
+    patch_fit(Path(a.src), Path(a.dst))
+    print(f"Zapisano {a.dst}")
+    return 0
+
+
+def cmd_garmin_login(_a) -> int:
+    from garminconnect import Garmin
+    import getpass
+
+    g = Garmin(input("Email Garmin: "), getpass.getpass("Hasło: "),
+               prompt_mfa=lambda: input("Kod MFA: "))
+    g.login()
+    print("\nWklej poniższą linię jako zmienną środowiskową GARMINTOKENS:\n")
+    print(g.client.dumps())
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    i = sub.add_parser("import")
+    i.add_argument("--days", type=int, default=3, help="ile dni wstecz (domyślnie 3)")
+    i.add_argument("--activity", type=int, help="konkretne ID aktywności Stravy")
+    i.add_argument("--dry-run", action="store_true", help="tylko pokaż, co zostałoby wysłane")
+    i.add_argument("--trainer-flag", action="store_true",
+                   help="łap też treningi z flagą 'trainer' bez dopasowanego sprzętu")
+    i.set_defaults(fn=cmd_import)
+    pu = sub.add_parser("push", help="przepisz pliki .fit na Edge 520 i wyślij do Garmin Connect")
+    pu.add_argument("files", nargs="+")
+    pu.add_argument("--dry-run", action="store_true")
+    pu.set_defaults(fn=cmd_push)
+    pt = sub.add_parser("patch")
+    pt.add_argument("src"); pt.add_argument("dst")
+    pt.set_defaults(fn=cmd_patch)
+    sub.add_parser("garmin-login").set_defaults(fn=cmd_garmin_login)
+    a = p.parse_args()
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

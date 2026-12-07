@@ -294,7 +294,7 @@ SHEET_ID = os.environ.get("SHEET_ID", "1etrZYgpKbs1dlaWF4DYpVfMHvcpHvHQ2_95HBeKF
 SHEET_TAB = os.environ.get("SHEET_TAB", "Rower")
 SHEET_START_ROW = int(os.environ.get("SHEET_START_ROW", "106"))
 SHEET_TZ = os.environ.get("SHEET_TZ", "Europe/Warsaw")
-SHEET_SECTION_END = "Bieżnia"   # nagłówek drugiej tabeli – pod nim nie wolno dopisywać rowerów
+SHEET_SECTION_END = "Bieżnia"   # nagłówek tabeli bieżni, jeśli stoi w tej zakładce – pod nim nie dopisujemy
 # Kolumny: A Date, B Time, C Elevation, D Weighted Avg Power, E Avg Power, F Avg HR,
 #          G, H formuły, I plan (zawsze puste), J komentarz.
 SHEET_CHECK_COLS = (0, 1, 3, 4, 5, 8, 9)   # C, G, H są wstępnie wypełnione – nie liczą się
@@ -387,7 +387,8 @@ def plan_sheet_write(values: list[list], e: dict, start_row: int = SHEET_START_R
     """Zdecyduj, co zrobić z wpisem. `values` to cały arkusz (get_all_values), wiersz 1 = values[0].
 
     ("duplicate", r)  trening już jest w wierszu r (ta sama data, czas i średnia moc)
-    ("fill", r)       pierwszy pusty wiersz od start_row, przed nagłówkiem tabeli z bieżnią
+    ("fill", r)       pierwszy pusty wiersz od start_row (przed nagłówkiem tabeli z bieżnią, jeśli
+                      jeszcze jest w tej zakładce; bez niego wolne są też wiersze pod danymi)
     ("full", r)       brak pustych wierszy przed nagłówkiem bieżni (r) – nic nie zapisujemy
     Wypełnionych wierszy nigdy się nie nadpisuje; wolne miejsce zapewnia użytkownik.
     """
@@ -395,8 +396,8 @@ def plan_sheet_write(values: list[list], e: dict, start_row: int = SHEET_START_R
         row = values[r - 1] if r - 1 < len(values) else []
         return str(row[c]).strip() if c < len(row) else ""
 
-    end = next((r for r in range(start_row, len(values) + 1) if cell(r, 0) == SHEET_SECTION_END),
-               len(values) + 1)
+    marker = next((r for r in range(start_row, len(values) + 1) if cell(r, 0) == SHEET_SECTION_END), None)
+    end = marker or len(values) + 1
     date = entry_date(e)
     for r in range(3, end):
         if cell(r, 0) == date and cell(r, 1) == str(e["minutes"]) and cell(r, 4) == str(e["avg_power"]):
@@ -404,7 +405,9 @@ def plan_sheet_write(values: list[list], e: dict, start_row: int = SHEET_START_R
     for r in range(start_row, end):
         if all(cell(r, c) == "" for c in SHEET_CHECK_COLS):
             return "fill", r
-    return "full", end
+    if marker:
+        return "full", end
+    return "fill", max(end, start_row)   # brak znacznika: pierwszy wiersz pod danymi
 
 
 def sheet_ws():
@@ -433,10 +436,10 @@ def log_to_sheet(e: dict, dry_run: bool = False) -> str:
         raise RuntimeError(f"brak wolnych wierszy w arkuszu przed wierszem {r} ('{SHEET_SECTION_END}'); "
                            f"zrób miejsce i uruchom: python s2g.py log PLIK.fit")
     date = "'" + entry_date(e)   # apostrof: data ma zostać tekstem, jak w reszcie arkusza
-    # C, G, H są już w wolnym wierszu (n/a i formuły), kolumny I nie ruszamy
+    # kolumny I nie ruszamy; C, G, H zapisujemy zawsze (wolne wiersze nie muszą ich mieć)
     ws.batch_update([
-        {"range": f"A{r}:B{r}", "values": [[date, e["minutes"]]]},
-        {"range": f"D{r}:F{r}", "values": [[v(e["weighted"]), v(e["avg_power"]), v(e["avg_hr"])]]},
+        {"range": f"A{r}:H{r}", "values": [[date, e["minutes"], "n/a", v(e["weighted"]), v(e["avg_power"]),
+                                            v(e["avg_hr"]), f"=B{r}/C{r}*100", f"=E{r}/F{r}"]]},
         {"range": f"J{r}", "values": [[e["comment"]]]},
     ], value_input_option="USER_ENTERED")
     return f"+ arkusz, wiersz {r}: {line}"

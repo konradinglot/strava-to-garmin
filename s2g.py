@@ -6,11 +6,15 @@ Komendy:
   push FILES     przepisz pliki .fit na Edge 520, wyślij do Garmin Connect i dopisz do arkusza
   patch IN OUT   przepisz istniejący plik .fit tak, jakby pochodził z Edge 520
   log FILES      tylko dopisz trening z pliku .fit do arkusza (bez wysyłki do Garmina)
-  garmin-login   (lokalnie, jednorazowo) zaloguj się do Garmina i wypisz GARMINTOKENS
+  garmin-login   (lokalnie) zaloguj się do Garmina; z GARMIN_TOKENS_KEY zapisuje tokeny w gałęzi repo,
+                 bez niego wypisuje GARMINTOKENS
+  garmin-refresh odśwież tokeny Garmina i zapisz je w gałęzi repo (codziennie robi to GitHub Action)
+  garmin-keygen  wygeneruj klucz GARMIN_TOKENS_KEY
 
 Sekrety (zmienne środowiskowe):
   STRAVA_CLIENT_ID, STRAVA_CLIENT_SECRET, STRAVA_REFRESH_TOKEN
-  GARMINTOKENS   (JSON z `garmin-login`)
+  GARMIN_TOKENS_KEY  (klucz Fernet; tokeny Garmina są wtedy brane z zaszyfrowanej gałęzi garmin-tokens)
+  GARMINTOKENS   (JSON z `garmin-login`; zapasowo albo do pierwszego zapisu w gałęzi)
   GOOGLE_SERVICE_ACCOUNT_JSON   (JSON konta usługi; arkusz musi być mu udostępniony do edycji)
 Opcjonalne:
   SHEET_ID, SHEET_TAB, SHEET_START_ROW, SHEET_TZ   (domyślnie: arkusz "Rower i bieżnia",
@@ -246,15 +250,103 @@ def patch_fit(src: Path, dst: Path) -> None:
 
 
 # ------------------------------------------------------------------ Garmin --
+# Garmin przy każdym odświeżeniu wydaje nowy refresh token, a stary przestaje działać.
+# Dlatego aktualne tokeny trzymamy zaszyfrowane (Fernet, klucz GARMIN_TOKENS_KEY)
+# w osobnej gałęzi repo i zapisujemy je z powrotem po każdym użyciu.
+TOKENS_BRANCH = os.environ.get("GARMIN_TOKENS_BRANCH", "garmin-tokens")
+TOKENS_FILE = "garmintokens.enc"
+REPO_DIR = Path(__file__).resolve().parent
+
+
+def _git(*args: str, data: bytes | None = None) -> bytes:
+    import subprocess
+
+    env = {**os.environ}
+    for k, v in (("GIT_AUTHOR_NAME", "s2g"), ("GIT_AUTHOR_EMAIL", "s2g@users.noreply.github.com")):
+        env.setdefault(k, v)
+        env.setdefault(k.replace("AUTHOR", "COMMITTER"), v)
+    r = subprocess.run(["git", "-C", str(REPO_DIR), *args], input=data, capture_output=True, env=env)
+    if r.returncode:
+        raise RuntimeError(f"git {args[0]}: {r.stderr.decode(errors='replace').strip()}")
+    return r.stdout
+
+
+def _fernet():
+    key = os.environ.get("GARMIN_TOKENS_KEY")
+    if not key:
+        return None
+    from cryptography.fernet import Fernet
+
+    return Fernet(key.strip().encode())
+
+
+class TokenStore:
+    """Zaszyfrowane tokeny Garmina w gałęzi TOKENS_BRANCH (gdy jest GARMIN_TOKENS_KEY)."""
+
+    def __init__(self):
+        self.f = _fernet()
+        self.parent: str | None = None   # commit gałęzi, z którego wczytano tokeny
+        self.saved: str | None = None    # ostatnio wczytany/zapisany JSON
+
+    def load(self) -> str | None:
+        if not self.f:
+            return None
+        try:
+            _git("fetch", "-q", "--depth", "1", "origin", f"+refs/heads/{TOKENS_BRANCH}:refs/s2g/tokens")
+        except RuntimeError as e:
+            print(f"(brak gałęzi {TOKENS_BRANCH} z tokenami – użyję GARMINTOKENS: {e})", file=sys.stderr)
+            return None
+        self.parent = _git("rev-parse", "refs/s2g/tokens").decode().strip()
+        enc = _git("show", f"refs/s2g/tokens:{TOKENS_FILE}")
+        self.saved = self.f.decrypt(enc.strip()).decode()
+        return self.saved
+
+    def save(self, tokens: str, msg: str = "Odśwież tokeny Garmina") -> bool:
+        """Zapisz tokeny, jeśli się zmieniły. Zwraca True, gdy coś wypchnięto."""
+        if not self.f or tokens == self.saved:
+            return False
+        blob = _git("hash-object", "-w", "--stdin", data=self.f.encrypt(tokens.encode()) + b"\n").decode().strip()
+        tree = _git("mktree", data=f"100644 blob {blob}\t{TOKENS_FILE}\n".encode()).decode().strip()
+        args = ["commit-tree", tree, "-m", msg] + (["-p", self.parent] if self.parent else [])
+        commit = _git(*args).decode().strip()
+        _git("push", "-q", "origin", f"{commit}:refs/heads/{TOKENS_BRANCH}")
+        self.parent, self.saved = commit, tokens
+        return True
+
+
+_STORE: TokenStore | None = None
+
+
+def _save_tokens_at_exit(g) -> None:
+    try:
+        if _STORE and _STORE.save(g.client.dumps()):
+            print(f"Zapisano odświeżone tokeny Garmina w gałęzi {TOKENS_BRANCH}.", file=sys.stderr)
+    except Exception as e:
+        print(f"UWAGA: nie udało się zapisać odświeżonych tokenów Garmina ({e}). "
+              "Następne użycie może wymagać ponownego `garmin-login`.", file=sys.stderr)
+
+
 def garmin_client():
+    import atexit
     from garminconnect import Garmin
 
-    tokens = os.environ.get("GARMINTOKENS")
-    if not tokens:
-        raise SystemExit("Brak GARMINTOKENS – uruchom lokalnie: python s2g.py garmin-login")
-    g = Garmin()
-    g.login(tokenstore=tokens)
-    return g
+    global _STORE
+    _STORE = TokenStore()
+    candidates = [t for t in (_STORE.load(), os.environ.get("GARMINTOKENS")) if t]
+    if not candidates:
+        raise SystemExit("Brak tokenów Garmina – uruchom lokalnie: python s2g.py garmin-login")
+    err = None
+    for tokens in dict.fromkeys(candidates):   # najpierw gałąź, potem GARMINTOKENS
+        g = Garmin()
+        try:
+            g.login(tokenstore=tokens)
+        except Exception as e:
+            err = e
+            continue
+        atexit.register(_save_tokens_at_exit, g)
+        return g
+    raise SystemExit(f"Logowanie do Garmina tokenami nie powiodło się ({err}) – "
+                     "uruchom lokalnie: python s2g.py garmin-login")
 
 
 def garmin_has_activity(g, start: datetime) -> bool:
@@ -564,8 +656,37 @@ def cmd_garmin_login(_a) -> int:
     g = Garmin(input("Email Garmin: "), getpass.getpass("Hasło: "),
                prompt_mfa=lambda: input("Kod MFA: "))
     g.login()
+    store = TokenStore()
+    if store.f:
+        store.load()
+        store.save(g.client.dumps(), "Nowe tokeny Garmina (garmin-login)")
+        print(f"\nZapisano zaszyfrowane tokeny w gałęzi {TOKENS_BRANCH}.")
+        return 0
     print("\nWklej poniższą linię jako zmienną środowiskową GARMINTOKENS:\n")
     print(g.client.dumps())
+    return 0
+
+
+def cmd_garmin_refresh(_a) -> int:
+    import base64
+
+    if not _fernet():
+        raise SystemExit("Brak GARMIN_TOKENS_KEY – bez niego odświeżonych tokenów nie da się zapisać.")
+    g = garmin_client()
+    g.client._refresh_session()      # wymuś odświeżenie, żeby refresh token nie wygasł
+    g.get_full_name()                # sprawdź, że nowy token działa
+    _save_tokens_at_exit(g)
+    payload = g.client.di_token.split(".")[1]
+    exp = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))).get("exp")
+    if exp:
+        print(f"Token Garmina odświeżony, ważny do {datetime.fromtimestamp(exp, timezone.utc):%Y-%m-%d %H:%M} UTC.")
+    return 0
+
+
+def cmd_garmin_keygen(_a) -> int:
+    from cryptography.fernet import Fernet
+
+    print(Fernet.generate_key().decode())
     return 0
 
 
@@ -591,6 +712,8 @@ def main() -> int:
     pt.add_argument("src"); pt.add_argument("dst")
     pt.set_defaults(fn=cmd_patch)
     sub.add_parser("garmin-login").set_defaults(fn=cmd_garmin_login)
+    sub.add_parser("garmin-refresh", help="odśwież tokeny Garmina i zapisz je w gałęzi repo").set_defaults(fn=cmd_garmin_refresh)
+    sub.add_parser("garmin-keygen", help="wygeneruj klucz GARMIN_TOKENS_KEY").set_defaults(fn=cmd_garmin_keygen)
     a = p.parse_args()
     return a.fn(a)
 

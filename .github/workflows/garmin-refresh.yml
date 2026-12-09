@@ -1,0 +1,26 @@
+name: Odśwież tokeny Garmina
+
+on:
+  schedule:
+    - cron: "17 3 * * *"   # codziennie ok. 4:17 czasu polskiego
+  workflow_dispatch:
+
+permissions:
+  contents: write          # zapis zaszyfrowanych tokenów w gałęzi garmin-tokens
+
+concurrency:
+  group: garmin-tokens
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "garminconnect>=0.3.21" "cryptography>=41"
+      - run: python s2g.py garmin-refresh
+        env:
+          GARMIN_TOKENS_KEY: ${{ secrets.GARMIN_TOKENS_KEY }}
+          GARMINTOKENS: ${{ secrets.GARMINTOKENS }}   # opcjonalny, tylko do pierwszego zapisu
